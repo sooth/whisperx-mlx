@@ -48,3 +48,7 @@ htmlcov/
 *.pt
 *.bin
 *.safetensors
+
+# Native build artifacts
+src/whisperx_mlx/_native/*.dylib
+src/whisperx_mlx/_native/*.o

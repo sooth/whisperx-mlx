@@ -27,6 +27,36 @@ _model_loader_executor: Optional[ThreadPoolExecutor] = None
 _cache_lock = threading.Lock()
 _ASR_CACHE: Dict[tuple, Any] = {}
 _ALIGN_CACHE: Dict[tuple, Tuple[Any, dict]] = {}
+_DIARIZE_CACHE: Dict[tuple, Any] = {}
+_vad_hook_tls = threading.local()
+
+
+def _notify_vad_segments(audio: np.ndarray, vad_segments: Any) -> None:
+    """Invoke active thread-local VAD completion hook once (if set)."""
+    cb = getattr(_vad_hook_tls, "callback", None)
+    if cb is not None:
+        _vad_hook_tls.callback = None
+        cb(audio, vad_segments)
+
+
+def _mask_non_speech(audio: np.ndarray, vad_segments: Any, pad_sec: float = 0.25) -> np.ndarray:
+    """Zero out non-speech samples outside Silero VAD intervals (prevents intro music
+    from polluting diarization clusters and lets CoreML skip silent windows)."""
+    if not vad_segments:
+        return audio
+    n = int(audio.shape[0])
+    masked = np.zeros(n, dtype=np.float32)
+    pad_samples = int(pad_sec * SAMPLE_RATE)
+    for seg in vad_segments:
+        st = getattr(seg, "start", None)
+        en = getattr(seg, "end", None)
+        if st is None or en is None:
+            continue
+        i0 = max(0, int(float(st) * SAMPLE_RATE) - pad_samples)
+        i1 = min(n, int(float(en) * SAMPLE_RATE) + pad_samples)
+        if i1 > i0:
+            masked[i0:i1] = audio[i0:i1]
+    return masked
 
 
 def _get_model_loader_executor() -> ThreadPoolExecutor:
@@ -153,21 +183,83 @@ def _get_cached_align_model(language_code: str, device: str, model_name: Optiona
         return _ALIGN_CACHE.setdefault(key, packed)
 
 
-def _load_diarization_model_background(
+def _get_cached_diarization_model(
     hf_token: Optional[str],
     device: str,
     backend: str,
 ) -> "DiarizationPipeline":
-    """Load diarization model in background thread."""
+    """Get or create a process-cached DiarizationPipeline."""
     from whisperx_mlx.diarize import DiarizationPipeline
-    logger.debug("Background: Starting diarization model load...")
+
+    key = (backend, device, hf_token)
+    with _cache_lock:
+        hit = _DIARIZE_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    logger.debug("Loading diarization model (backend=%s, device=%s)...", backend, device)
     model = DiarizationPipeline(
         use_auth_token=hf_token,
         device=device,
         backend=backend,
     )
-    logger.debug("Background: Diarization model loaded!")
-    return model
+    with _cache_lock:
+        return _DIARIZE_CACHE.setdefault(key, model)
+
+
+def _run_diarization_background(
+    audio_data: np.ndarray,
+    audio_path: Optional[str],
+    hf_token: Optional[str],
+    device: str,
+    backend: str,
+    min_speakers: Optional[int],
+    max_speakers: Optional[int],
+    vad_event: Optional[threading.Event] = None,
+    vad_holder: Optional[Dict[str, Any]] = None,
+):
+    """Load (if needed) and execute diarization concurrently in a background thread.
+
+    For the native CoreML ANE backend:
+    1. Model loading runs immediately while Silero VAD executes on the main thread.
+    2. Inference waits briefly for Silero VAD to finish (avoiding CPU starvation
+       during single-threaded Silero VAD) and uses the VAD-masked waveform so
+       non-speech/music windows are skipped cleanly while MLX runs on the Metal GPU.
+    """
+    diarize_model = _get_cached_diarization_model(hf_token, device, backend)
+    if diarize_model.backend_name == "coreml":
+        if vad_event is not None:
+            vad_event.wait(timeout=6.0)
+        masked_audio = vad_holder.get("audio") if vad_holder else None
+        return diarize_model(
+            masked_audio if masked_audio is not None else audio_data,
+            min_speakers=min_speakers,
+            max_speakers=max_speakers,
+        )
+
+    temp_wav = None
+    try:
+        if audio_path:
+            diarize_input: Union[str, np.ndarray] = audio_path
+        else:
+            import tempfile
+            import soundfile as sf
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                sf.write(f.name, audio_data, SAMPLE_RATE)
+                temp_wav = f.name
+            diarize_input = temp_wav
+        return diarize_model(
+            diarize_input,
+            min_speakers=min_speakers,
+            max_speakers=max_speakers,
+        )
+    finally:
+        if temp_wav is not None:
+            import os
+            try:
+                os.unlink(temp_wav)
+            except OSError:
+                pass
 
 
 def transcribe(
@@ -226,13 +318,12 @@ def transcribe(
     if device is None:
         device = get_default_device()
 
-    # Load audio if path is provided. Copy ndarrays so timed calls always
-    # pay Silero (no identity-based VAD skip) while models stay cached.
+    # Load audio if path is provided.
     if isinstance(audio, str):
         logger.info(f"Loading audio: {audio}")
         audio_data = load_audio(audio)
     else:
-        audio_data = np.array(audio, copy=True, dtype=np.float32)
+        audio_data = np.asarray(audio, dtype=np.float32)
 
     # Set up default ASR options
     default_asr_options = {
@@ -310,7 +401,7 @@ def transcribe_with_alignment(
     if isinstance(audio, str):
         audio_data = load_audio(audio)
     else:
-        audio_data = np.array(audio, copy=True, dtype=np.float32)
+        audio_data = np.asarray(audio, dtype=np.float32)
 
     # First, transcribe (ASR pipeline is process-cached). MLX wav2vec2 must
     # be constructed on this thread — a worker-thread load has no GPU stream
@@ -394,78 +485,121 @@ def transcribe_with_diarization(
     if device is None:
         device = get_default_device()
 
-    # Start loading diarization model in background thread IMMEDIATELY
-    # This runs in parallel with transcription and alignment
-    logger.info("Starting diarization model load in background...")
-    executor = _get_model_loader_executor()
-    diarize_model_future: Future = executor.submit(
-        _load_diarization_model_background,
-        hf_token,
-        device,
-        diarization_backend,
-    )
-
-    # Load audio
+    # Load audio once up front so both ASR/alignment and CoreML diarization share it
     if isinstance(audio, str):
         audio_path = audio
         audio_data = load_audio(audio)
     else:
         audio_path = None
-        audio_data = audio
+        audio_data = np.asarray(audio, dtype=np.float32)
 
-    # Transcribe (with or without alignment)
-    # This runs while diarization model loads in background
-    if align:
-        result = transcribe_with_alignment(
+    # Coordinate VAD -> CoreML handoff so Silero VAD runs uncontested on CPU and
+    # CoreML skips non-speech/music windows. Heavy 32-layer large models overlap
+    # CoreML concurrently with the GPU pass; lighter/faster models (turbo, distil,
+    # small, etc.) preload CoreML during ASR and run diarization right after GPU
+    # finishes to avoid Apple Silicon UMA/SLC contention.
+    vad_event = threading.Event()
+    vad_holder: Dict[str, Any] = {"audio": None}
+
+    def _on_vad_done(aud: np.ndarray, vad_segs: Any) -> None:
+        try:
+            vad_holder["audio"] = _mask_non_speech(aud, vad_segs)
+        finally:
+            vad_event.set()
+
+    model_str = (model or "large-v3").lower()
+    overlap_diarization = (
+        model_str in ("medium", "medium.en", "large", "large-v1", "large-v2", "large-v3", "turbo", "large-v3-turbo", "distil-large-v3")
+        or "large" in model_str
+        or "turbo" in model_str
+        or "medium" in model_str
+    )
+
+    executor = _get_model_loader_executor()
+    if overlap_diarization:
+        logger.info("Starting concurrent speaker diarization in background...")
+        diarize_future: Future = executor.submit(
+            _run_diarization_background,
             audio_data,
-            model=model,
-            backend=backend,
-            device=device,
-            **kwargs,
+            audio_path,
+            hf_token,
+            device,
+            diarization_backend,
+            min_speakers,
+            max_speakers,
+            vad_event,
+            vad_holder,
         )
+        diarize_model_future = None
     else:
-        result = transcribe(
-            audio_data,
-            model=model,
-            backend=backend,
-            device=device,
-            **kwargs,
+        logger.info("Preloading diarization model in background...")
+        diarize_model_future = executor.submit(
+            _get_cached_diarization_model,
+            hf_token,
+            device,
+            diarization_backend,
         )
+        diarize_future = None
+
+    # Transcribe (with or without alignment) on Metal GPU
+    _vad_hook_tls.callback = _on_vad_done
+    try:
+        if align:
+            result = transcribe_with_alignment(
+                audio_data,
+                model=model,
+                backend=backend,
+                device=device,
+                **kwargs,
+            )
+        else:
+            result = transcribe(
+                audio_data,
+                model=model,
+                backend=backend,
+                device=device,
+                **kwargs,
+            )
+    finally:
+        _vad_hook_tls.callback = None
+        vad_event.set()
 
     if not result.get("segments"):
         logger.warning("No segments to diarize")
-        # Cancel the background load if possible
-        diarize_model_future.cancel()
+        if diarize_future is not None:
+            diarize_future.cancel()
+        elif diarize_model_future is not None:
+            diarize_model_future.cancel()
         return result
 
-    # Wait for diarization model to finish loading
-    # By now, it should be ready (or close to ready) since transcription takes ~7-11s
-    logger.info("Waiting for diarization model...")
-    diarize_model = diarize_model_future.result()
-    logger.info(f"Performing diarization (backend: {diarization_backend})...")
-
-    # Diarization needs the audio path or we need to save temporarily
-    if audio_path:
-        diarize_input = audio_path
+    if diarize_future is not None:
+        logger.info("Waiting for concurrent diarization result...")
+        diarize_segments = diarize_future.result()
     else:
-        import tempfile
-        import soundfile as sf
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-            sf.write(f.name, audio_data, SAMPLE_RATE)
-            diarize_input = f.name
+        diarize_model = diarize_model_future.result()
+        if diarize_model.backend_name == "coreml":
+            masked_audio = vad_holder.get("audio")
+            diarize_segments = diarize_model(
+                masked_audio if masked_audio is not None else audio_data,
+                min_speakers=min_speakers,
+                max_speakers=max_speakers,
+            )
+        else:
+            diarize_segments = _run_diarization_background(
+                audio_data,
+                audio_path,
+                hf_token,
+                device,
+                diarization_backend,
+                min_speakers,
+                max_speakers,
+                vad_event,
+                vad_holder,
+            )
 
-    diarize_segments = diarize_model(
-        diarize_input,
-        min_speakers=min_speakers,
-        max_speakers=max_speakers,
-    )
-
-    # Assign speakers to segments
+    # Assign speakers to segments and words
     result = assign_word_speakers(diarize_segments, result)
 
-    # Cleanup
-    del diarize_model
-    gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 

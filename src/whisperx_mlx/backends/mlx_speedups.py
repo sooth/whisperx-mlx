@@ -133,6 +133,7 @@ def apply_mlx_decode_speedups() -> None:
     GreedyDecoder.update = greedy_update
     _patch_preallocated_kv()
     _patch_encoder_sdpa()
+    _patch_decoding_loop()
     _APPLIED = True
 
 
@@ -153,6 +154,15 @@ class _PreallocKV:
         self.self_k[layer][:, off : off + t, :] = k
         self.self_v[layer][:, off : off + t, :] = v
         return self.self_k[layer][:, : off + t, :], self.self_v[layer][:, : off + t, :]
+
+    def compact(self, keep_idx) -> None:
+        """Drop finished EOT batch rows from self and cross KV caches."""
+        self.self_k = [k[keep_idx] for k in self.self_k]
+        self.self_v = [v[keep_idx] for v in self.self_v]
+        self.cross = [
+            (c[0][keep_idx], c[1][keep_idx]) if c is not None else None
+            for c in self.cross
+        ]
 
 
 def _patch_preallocated_kv() -> None:
@@ -246,6 +256,129 @@ def _patch_encoder_sdpa() -> None:
         return out, None
 
     MultiHeadAttention.qkv_attention = qkv_attention
+
+
+def _patch_decoding_loop() -> None:
+    """Reduce per-token CPU-GPU EOT sync frequency and compact finished EOT rows on large batches.
+
+    - Periodic EOT check (every 4 steps): keeps Metal pipeline queued ahead while
+      greedy_update's eot_mask safely right-pads finished rows with EOT (bit-exact).
+    - Active EOT compaction (only when n_batch >= 8 and >= 4 rows have hit EOT):
+      slices finished rows out of tokens, audio_features, and _PreallocKV so short
+      utterances don't burn Cross-KV bandwidth waiting for one long 30s chunk.
+    """
+    import mlx.core as mx
+    from mlx_whisper.decoding import DecodingTask
+
+    orig_main_loop = DecodingTask._main_loop
+
+    def _main_loop_fast(self, audio_features: mx.array, tokens: mx.array):
+        if self.n_group > 1:
+            return orig_main_loop(self, audio_features, tokens)
+
+        n_batch = int(tokens.shape[0])
+        eot = int(self.tokenizer.eot)
+        sum_logprobs = mx.zeros(n_batch)
+
+        def _step(inputs, af, toks, slp):
+            pre_logits = self.inference.logits(inputs, af)
+            logits = pre_logits[:, -1]
+            for logit_filter in self.logit_filters:
+                logits = logit_filter.apply(logits, toks)
+            toks, completed, slp = self.decoder.update(toks, logits, slp)
+            return toks, completed, slp, pre_logits
+
+        tokens, completed, sum_logprobs, pre_logits = _step(
+            tokens, audio_features, tokens, sum_logprobs
+        )
+        if self.tokenizer.no_speech is not None:
+            probs_at_sot = mx.softmax(pre_logits[:, self.sot_index], axis=-1)
+            no_speech_probs = probs_at_sot[:, self.tokenizer.no_speech]
+        else:
+            no_speech_probs = mx.full(n_batch, mx.nan)
+        mx.async_eval(completed, tokens, sum_logprobs, no_speech_probs)
+
+        can_compact = n_batch >= 8
+        active_orig_idx = list(range(n_batch))
+        finished_rows: dict[int, tuple[list[int], float]] = {}
+
+        check_every = 4
+        pending_check = completed
+        pending_tokens = tokens
+        pending_slp = sum_logprobs
+
+        for i in range(1, self.sample_len):
+            if tokens.shape[-1] > self.n_ctx:
+                break
+
+            inputs = tokens[:, -1:]
+            next_tokens, next_completed, next_sum_logprobs, _ = _step(
+                inputs, audio_features, tokens, sum_logprobs
+            )
+
+            # Check completion every `check_every` steps to avoid per-token host stalls
+            if (i % check_every) == 0:
+                mx.async_eval(next_completed, next_tokens, next_sum_logprobs)
+                if bool(pending_check.item()):
+                    tokens = pending_tokens
+                    sum_logprobs = pending_slp
+                    break
+
+                # Compact finished EOT rows on large batches (>= 8) once >= 4 rows finish
+                if can_compact and len(active_orig_idx) > 4:
+                    last_col = pending_tokens[:, -1].tolist()
+                    done_pos = [pos for pos, tok in enumerate(last_col) if tok == eot]
+                    if len(done_pos) >= 4 and len(done_pos) < len(active_orig_idx):
+                        keep_pos = [pos for pos, tok in enumerate(last_col) if tok != eot]
+                        # Evaluate next_tokens before slicing so KV offset matches next_tokens
+                        mx.eval(next_tokens, next_sum_logprobs)
+                        tok_lists = next_tokens.tolist()
+                        slp_list = next_sum_logprobs.tolist()
+                        for pos in done_pos:
+                            orig_b = active_orig_idx[pos]
+                            finished_rows[orig_b] = (tok_lists[pos], float(slp_list[pos]))
+
+                        keep_idx = mx.array(keep_pos, dtype=mx.int32)
+                        next_tokens = next_tokens[keep_idx]
+                        next_sum_logprobs = next_sum_logprobs[keep_idx]
+                        audio_features = audio_features[keep_idx]
+                        store = getattr(self.inference, "_prealloc", None)
+                        if store is not None:
+                            store.compact(keep_idx)
+                        active_orig_idx = [active_orig_idx[pos] for pos in keep_pos]
+                        next_completed = mx.all(next_tokens[:, -1] == eot)
+                        mx.async_eval(next_completed, next_tokens, next_sum_logprobs)
+
+                pending_check = next_completed
+                pending_tokens = next_tokens
+                pending_slp = next_sum_logprobs
+
+            tokens = next_tokens
+            completed = next_completed
+            sum_logprobs = next_sum_logprobs
+
+        if finished_rows:
+            mx.eval(tokens, sum_logprobs)
+            active_toks = tokens.tolist()
+            active_slp = sum_logprobs.tolist()
+            for pos, orig_b in enumerate(active_orig_idx):
+                finished_rows[orig_b] = (active_toks[pos], float(active_slp[pos]))
+
+            max_t = max(len(v[0]) for v in finished_rows.values())
+            padded_toks = []
+            ordered_slp = []
+            for b in range(n_batch):
+                seq, lp = finished_rows[b]
+                if len(seq) < max_t:
+                    seq = seq + [eot] * (max_t - len(seq))
+                padded_toks.append(seq)
+                ordered_slp.append(lp)
+            tokens = mx.array(padded_toks, dtype=tokens.dtype)
+            sum_logprobs = mx.array(ordered_slp, dtype=sum_logprobs.dtype)
+
+        return tokens, sum_logprobs, no_speech_probs
+
+    DecodingTask._main_loop = _main_loop_fast
 
 
 def preheat_metal() -> None:

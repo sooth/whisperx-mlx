@@ -99,7 +99,7 @@ def get_trellis_np(emission: np.ndarray, tokens: List[int], blank_id: int = 0) -
 
     # Last rows in first column that would require impossible alignment
     if num_tokens > 1:
-        trellis[-num_tokens + 1:, 0] = np.inf
+        trellis[-num_tokens + 1:, 0] = -np.inf
 
     # Fill trellis using vectorized operations where possible
     # Pre-compute all wildcard emissions for tokens[1:]
@@ -162,22 +162,20 @@ def backtrack_beam_np(
             t = time_idx
             j = token_idx
 
-            # Probabilities
-            p_stay = float(np.exp(emission[t - 1, blank_id]))
-
-            # Get change probability
+            # Scores from trellis (include transition emission probabilities)
+            stay_emit = float(emission[t - 1, blank_id])
             token_val = tokens_arr[j]
             if token_val == -1:
-                # Wildcard: use max non-blank
                 mask = np.ones(emission.shape[1], dtype=bool)
                 mask[blank_id] = False
-                p_change = float(np.exp(emission[t - 1, mask].max()))
+                change_emit = float(emission[t - 1, mask].max())
             else:
-                p_change = float(np.exp(emission[t - 1, token_val]))
+                change_emit = float(emission[t - 1, token_val])
+            p_stay = float(math.exp(stay_emit))
+            p_change = float(math.exp(change_emit))
 
-            # Scores from trellis
-            stay_score = float(trellis[t - 1, j])
-            change_score = float(trellis[t - 1, j - 1]) if j > 0 else -np.inf
+            stay_score = float(trellis[t - 1, j]) + stay_emit
+            change_score = (float(trellis[t - 1, j - 1]) + change_emit) if j > 0 else -np.inf
 
             # Stay transition
             if not math.isinf(stay_score):
@@ -279,3 +277,42 @@ def align_segment_np(
     # Need transcript for merge_repeats
     # This function should be called with pre-processed text
     return path, trellis
+
+
+def align_chars_native_or_np(
+    emission: np.ndarray,
+    tokens: List[int],
+    text_clean: str,
+    blank_id: int = 0,
+    pipe_id: int = -1,
+    blank_stay_penalty: float = 0.35,
+) -> Optional[List[Segment]]:
+    """Align characters using the C++20 Viterbi CTC kernel (with NumPy fallback)."""
+    from whisperx_mlx._native import get_native_lib, native_ctc_align
+
+    if get_native_lib() is not None:
+        native_res = native_ctc_align(
+            emission,
+            tokens,
+            blank_id=blank_id,
+            pipe_id=pipe_id,
+            blank_stay_penalty=blank_stay_penalty,
+        )
+        if native_res is None:
+            return None
+        starts, ends, scores = native_res
+        return [
+            Segment(
+                text_clean[j],
+                int(starts[j]),
+                int(ends[j]),
+                float(scores[j]),
+            )
+            for j in range(len(tokens))
+        ]
+
+    trellis = get_trellis_np(emission, tokens, blank_id)
+    path = backtrack_beam_np(trellis, emission, tokens, blank_id, beam_width=2)
+    if path is None:
+        return None
+    return merge_repeats_np(path, text_clean)

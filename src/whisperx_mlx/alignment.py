@@ -35,14 +35,64 @@ try:
 except ImportError:
     MLX_AVAILABLE = False
 
-# Import NumPy CTC functions for MLX path
+# Import NumPy/Native CTC functions for MLX path
 from whisperx_mlx.backends.ctc_numpy import (
+    align_chars_native_or_np,
     get_trellis_np,
     backtrack_beam_np,
     merge_repeats_np,
     Point as PointNp,
     Segment as SegmentNp,
 )
+
+_SENTENCE_SPLITTER = None
+
+
+def _get_sentence_splitter():
+    """Return process-cached NLTK Punkt English sentence splitter."""
+    global _SENTENCE_SPLITTER
+    if _SENTENCE_SPLITTER is None:
+        try:
+            _SENTENCE_SPLITTER = nltk_load("tokenizers/punkt/english.pickle")
+        except LookupError:
+            nltk.download("punkt_tab", quiet=True)
+            _SENTENCE_SPLITTER = nltk_load("tokenizers/punkt/english.pickle")
+    return _SENTENCE_SPLITTER
+
+
+def _interpolate_optional_floats(values: List[Optional[float]], method: str = "nearest") -> List[Optional[float]]:
+    """Interpolate missing float values (nearest/linear + ffill/bfill) without Pandas."""
+    n = len(values)
+    if n == 0:
+        return []
+    valid_idx = [i for i, v in enumerate(values) if v is not None and not math.isnan(v)]
+    if not valid_idx:
+        return [None] * n
+    if len(valid_idx) == n:
+        return list(values)
+
+    out: List[Optional[float]] = list(values)
+    first_v = values[valid_idx[0]]
+    last_v = values[valid_idx[-1]]
+    for i in range(0, valid_idx[0]):
+        out[i] = first_v
+    for i in range(valid_idx[-1] + 1, n):
+        out[i] = last_v
+
+    for k in range(len(valid_idx) - 1):
+        i0 = valid_idx[k]
+        i1 = valid_idx[k + 1]
+        v0 = float(values[i0])
+        v1 = float(values[i1])
+        span = i1 - i0
+        for i in range(i0 + 1, i1):
+            if method == "linear":
+                frac = (i - i0) / span
+                out[i] = v0 + frac * (v1 - v0)
+            else:
+                # 'nearest' matches pandas Series.interpolate(method='nearest')
+                out[i] = v0 if (i - i0) <= (i1 - i) else v1
+    return out
 
 LANGUAGES_WITHOUT_SPACES = ["ja", "zh"]
 
@@ -257,14 +307,16 @@ def align(
     model_type = align_model_metadata["type"]
 
     # 1. Preprocess to keep only characters in dictionary
-    total_segments = len(list(transcript))
     transcript = list(transcript)  # Convert to list if iterator
+    total_segments = len(transcript)
+    sentence_splitter = _get_sentence_splitter()
 
-    try:
-        sentence_splitter = nltk_load("tokenizers/punkt/english.pickle")
-    except LookupError:
-        nltk.download("punkt_tab", quiet=True)
-        sentence_splitter = nltk_load("tokenizers/punkt/english.pickle")
+    blank_id = 0
+    for char, code in model_dictionary.items():
+        if char == "[pad]" or char == "<pad>":
+            blank_id = code
+    pipe_id = model_dictionary.get("|", -1)
+    is_spaceless = model_lang in LANGUAGES_WITHOUT_SPACES
 
     # Store temporary processing values
     segment_data: dict = {}
@@ -391,131 +443,170 @@ def align(
             emission_np = None  # Will use PyTorch path
             emission = emissions[0].cpu().detach()
 
-        blank_id = 0
-        for char, code in model_dictionary.items():
-            if char == '[pad]' or char == '<pad>':
-                blank_id = code
-
-        # Use NumPy CTC for MLX path (fully PyTorch-free)
+        # Use native C++20 Viterbi CTC for MLX path (with NumPy fallback)
         if model_type == "mlx":
-            trellis_np = get_trellis_np(emission_np, tokens, blank_id)
-            path = backtrack_beam_np(trellis_np, emission_np, tokens, blank_id, beam_width=2)
-            # Convert trellis for downstream code
-            trellis = torch.from_numpy(trellis_np)
+            char_segments = align_chars_native_or_np(
+                emission_np,
+                tokens,
+                text_clean,
+                blank_id=blank_id,
+                pipe_id=pipe_id,
+            )
+            if char_segments is None:
+                logger.warning(f'Failed to align segment ("{segment["text"]}"): backtrack failed, resorting to original')
+                aligned_segments.append(aligned_seg)
+                continue
+            trellis_frames = int(emission_np.shape[0])
         else:
             trellis = get_trellis(emission, tokens, blank_id)
             path = backtrack_beam(trellis, emission, tokens, blank_id, beam_width=2)
-
-        if path is None:
-            logger.warning(f'Failed to align segment ("{segment["text"]}"): backtrack failed, resorting to original')
-            aligned_segments.append(aligned_seg)
-            continue
-
-        # Use appropriate merge_repeats based on path type
-        if model_type == "mlx":
-            char_segments = merge_repeats_np(path, text_clean)
-        else:
+            if path is None:
+                logger.warning(f'Failed to align segment ("{segment["text"]}"): backtrack failed, resorting to original')
+                aligned_segments.append(aligned_seg)
+                continue
             char_segments = merge_repeats(path, text_clean)
+            trellis_frames = int(trellis.size(0))
 
         duration = t2 - t1
-        # Ratio converts frame indices to seconds within the segment
-        # trellis has shape (num_frames, num_tokens)
-        trellis_frames = trellis.shape[0] if isinstance(trellis, np.ndarray) else trellis.size(0)
-        ratio = duration / (trellis_frames - 1)
+        ratio = (duration / (trellis_frames - 1)) if trellis_frames > 1 else duration
 
-        # assign timestamps to aligned characters
-        char_segments_arr = []
+        # O(L) direct character timestamp assignment (no O(L^2) .index() or Pandas DataFrame)
+        clean_cdx_map = {cdx: idx for idx, cdx in enumerate(segment_data[sdx]["clean_cdx"])}
+        text_len = len(text)
+        char_records = []
         word_idx = 0
         for cdx, char in enumerate(text):
-            start, end, score = None, None, None
-            if cdx in segment_data[sdx]["clean_cdx"]:
-                char_seg = char_segments[segment_data[sdx]["clean_cdx"].index(cdx)]
-                start = round(char_seg.start * ratio + t1, 3)
-                end = round(char_seg.end * ratio + t1, 3)
-                score = round(char_seg.score, 3)
+            c_idx = clean_cdx_map.get(cdx)
+            if c_idx is not None:
+                char_seg = char_segments[c_idx]
+                c_start = round(char_seg.start * ratio + t1, 3)
+                c_end = round(char_seg.end * ratio + t1, 3)
+                c_score = round(char_seg.score, 3)
+            else:
+                c_start = None
+                c_end = None
+                c_score = None
 
-            char_segments_arr.append(
-                {
-                    "char": char,
-                    "start": start,
-                    "end": end,
-                    "score": score,
-                    "word-idx": word_idx,
-                }
-            )
+            char_records.append((char, c_start, c_end, c_score, word_idx))
 
-            # increment word_idx, nltk word tokenization would probably be more robust here, but us space for now...
-            if model_lang in LANGUAGES_WITHOUT_SPACES:
+            if is_spaceless:
                 word_idx += 1
-            elif cdx == len(text) - 1 or text[cdx+1] == " ":
+            elif cdx == text_len - 1 or text[cdx + 1] == " ":
                 word_idx += 1
 
-        char_segments_arr = pd.DataFrame(char_segments_arr)
-
-        aligned_subsegments = []
-        # assign sentence_idx to each character index
-        char_segments_arr["sentence-idx"] = None
-        for sdx2, (sstart, send) in enumerate(segment_data[sdx]["sentence_spans"]):
-            curr_chars = char_segments_arr.loc[(char_segments_arr.index >= sstart) & (char_segments_arr.index <= send)]
-            char_segments_arr.loc[(char_segments_arr.index >= sstart) & (char_segments_arr.index <= send), "sentence-idx"] = sdx2
-
+        raw_subsegments = []
+        for sstart, send in segment_data[sdx]["sentence_spans"]:
+            # Half-open Punkt span [sstart, send)
+            curr_chars = char_records[sstart:send]
             sentence_text = text[sstart:send]
-            sentence_start = curr_chars["start"].min()
-            end_chars = curr_chars[curr_chars["char"] != ' ']
-            sentence_end = end_chars["end"].max()
+
+            sentence_start = None
+            sentence_end = None
             sentence_words = []
 
-            for word_idx in curr_chars["word-idx"].unique():
-                word_chars = curr_chars.loc[curr_chars["word-idx"] == word_idx]
-                word_text = "".join(word_chars["char"].tolist()).strip()
-                if len(word_text) == 0:
-                    continue
+            # Group characters in curr_chars by monotonically increasing word_idx
+            i = 0
+            n_curr = len(curr_chars)
+            while i < n_curr:
+                w_id = curr_chars[i][4]
+                j = i + 1
+                while j < n_curr and curr_chars[j][4] == w_id:
+                    j += 1
 
-                # dont use space character for alignment
-                word_chars = word_chars[word_chars["char"] != " "]
+                w_chars = []
+                w_start = None
+                w_end = None
+                w_score_sum = 0.0
+                w_score_cnt = 0
+                for k in range(i, j):
+                    ch, cs, ce, csc, _ = curr_chars[k]
+                    if cs is not None and (sentence_start is None or cs < sentence_start):
+                        sentence_start = cs
+                    if ch != " " and ce is not None and (sentence_end is None or ce > sentence_end):
+                        sentence_end = ce
+                    w_chars.append(ch)
+                    if ch != " ":
+                        if cs is not None and (w_start is None or cs < w_start):
+                            w_start = cs
+                        if ce is not None and (w_end is None or ce > w_end):
+                            w_end = ce
+                        if csc is not None:
+                            w_score_sum += csc
+                            w_score_cnt += 1
 
-                word_start = word_chars["start"].min()
-                word_end = word_chars["end"].max()
-                word_score = round(word_chars["score"].mean(), 3)
+                word_text = "".join(w_chars).strip()
+                if word_text:
+                    word_segment = {"word": word_text}
+                    if w_start is not None:
+                        word_segment["start"] = w_start
+                    if w_end is not None:
+                        word_segment["end"] = w_end
+                    if w_score_cnt > 0:
+                        word_segment["score"] = round(w_score_sum / w_score_cnt, 3)
+                    sentence_words.append(word_segment)
+                i = j
 
-                # -1 indicates unalignable
-                word_segment = {"word": word_text}
-
-                if not np.isnan(word_start):
-                    word_segment["start"] = word_start
-                if not np.isnan(word_end):
-                    word_segment["end"] = word_end
-                if not np.isnan(word_score):
-                    word_segment["score"] = word_score
-
-                sentence_words.append(word_segment)
-
-            aligned_subsegments.append({
+            subseg = {
                 "text": sentence_text,
                 "start": sentence_start,
                 "end": sentence_end,
                 "words": sentence_words,
-            })
-
+            }
             if return_char_alignments:
-                curr_chars = curr_chars[["char", "start", "end", "score"]]
-                curr_chars.fillna(-1, inplace=True)
-                curr_chars = curr_chars.to_dict("records")
-                curr_chars = [{key: val for key, val in char.items() if val != -1} for char in curr_chars]
-                aligned_subsegments[-1]["chars"] = curr_chars
+                subseg["chars"] = [
+                    {
+                        k: v
+                        for k, v in (
+                            ("char", ch),
+                            ("start", cs),
+                            ("end", ce),
+                            ("score", csc),
+                        )
+                        if v is not None
+                    }
+                    for ch, cs, ce, csc, _ in curr_chars
+                ]
+            raw_subsegments.append(subseg)
 
-        aligned_subsegments = pd.DataFrame(aligned_subsegments)
-        aligned_subsegments["start"] = interpolate_nans(aligned_subsegments["start"], method=interpolate_method)
-        aligned_subsegments["end"] = interpolate_nans(aligned_subsegments["end"], method=interpolate_method)
-        # concatenate sentences with same timestamps
-        agg_dict = {"text": " ".join, "words": "sum"}
-        if model_lang in LANGUAGES_WITHOUT_SPACES:
-            agg_dict["text"] = "".join
-        if return_char_alignments:
-            agg_dict["chars"] = "sum"
-        aligned_subsegments= aligned_subsegments.groupby(["start", "end"], as_index=False).agg(agg_dict)
-        aligned_subsegments = aligned_subsegments.to_dict('records')
-        aligned_segments += aligned_subsegments
+        if not raw_subsegments:
+            aligned_segments.append(aligned_seg)
+            continue
+
+        # Interpolate any missing sentence start/end values across subsegments
+        interp_starts = _interpolate_optional_floats(
+            [s["start"] for s in raw_subsegments], method=interpolate_method
+        )
+        interp_ends = _interpolate_optional_floats(
+            [s["end"] for s in raw_subsegments], method=interpolate_method
+        )
+        for s, st, en in zip(raw_subsegments, interp_starts, interp_ends):
+            s["start"] = st if st is not None else t1
+            s["end"] = en if en is not None else t2
+
+        # Group subsegments sharing identical (start, end), sorted by (start, end)
+        joiner = "" if is_spaceless else " "
+        grouped = {}
+        for s in raw_subsegments:
+            key = (s["start"], s["end"])
+            existing = grouped.get(key)
+            if existing is None:
+                entry = {
+                    "start": s["start"],
+                    "end": s["end"],
+                    "text": s["text"],
+                    "words": list(s["words"]),
+                }
+                if return_char_alignments:
+                    entry["chars"] = list(s.get("chars") or [])
+                grouped[key] = entry
+            else:
+                existing["text"] = existing["text"] + joiner + s["text"]
+                existing["words"].extend(s["words"])
+                if return_char_alignments:
+                    existing["chars"].extend(s.get("chars") or [])
+
+        for key in sorted(grouped.keys()):
+            aligned_segments.append(grouped[key])
 
     # create word_segments list
     word_segments: List[SingleWordSegment] = []

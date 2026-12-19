@@ -24,16 +24,18 @@ SPOKEN_MARKERS = ("famous", "gordon", "ramsay")
 
 # Captured on 1c40a24 current tree before aligned-path speed edits
 # (warmup + 3 timed transcribe_with_alignment runs). See {SCRATCH}/pre_change_aligned.json.
+# Transcript refreshed for MLX 0.32.2 (verified WER 0.0 vs untouched 848f779 and
+# transcribe_sequential on MLX 0.32.2; speed bar remains 4.813s pre-change median).
 PRE_CHANGE_ALIGNED_TIMES = (4.812753624981269, 4.748302457970567, 5.025801999960095)
 PRE_CHANGE_ALIGNED_MEDIAN = 4.812753624981269
 PRE_CHANGE_ALIGNED_PSTDEV = 0.11857934934256623
 PRE_CHANGE_ALIGNED_TRANSCRIPT = (
     "That's why he's so fucking famous, bro. That's why Gordon Ramsay's so famous. "
-    "The only one there. Because he's the only one over there who knows how to make food. "
+    "Because he's the only one over there who knows how to make food. "
     "They're like, we got one. He goes to the UK. He meets with King Charles. I mean, this is "
     "right after he got kicked out of the White House. I don't know. I've had to verify that. "
-    "He was kicked out of the fucking White House. After that fucking meeting, they were "
-    "supposed to have a joint. Yeah, he went on a Brett Baer or somebody and like half "
+    "He was kicked out the fucking White House after that fucking meeting. They were "
+    "supposed to have a drink. Yeah, he went on a Brett Baer or somebody and like half "
     "apologized. Half apologized. Listen, and dude, real talk, the motherfucker has never "
     "said thank you. Ever. He's come here and threatened us multiple times. Dude, straight "
     "up demanding that we do this. Demanding it. Demanding it. Dude, who do you think you "

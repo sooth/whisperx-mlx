@@ -93,60 +93,106 @@ def assign_word_speakers(
     diarize_segments: List[Segment],
     transcript_result: Dict[str, Any],
     speaker_embeddings: Optional[Dict[str, np.ndarray]] = None,
+    fill_nearest: bool = True,
+    max_nearest_gap: float = 15.0,
 ) -> Dict[str, Any]:
-    """Assign speaker labels to transcript segments based on diarization.
+    """Assign speaker labels to transcript segments and words based on diarization.
 
-    This function aligns diarization results with transcription to determine
-    which speaker said each segment/word.
-
-    Args:
-        diarize_segments: Segments from diarization with speaker labels
-        transcript_result: Transcription result with segments
-        speaker_embeddings: Optional speaker embeddings
-
-    Returns:
-        Transcript result with speaker labels added to segments
+    Uses O((W + D) log D) sorted interval overlap for both segments and words,
+    with fallback to the parent segment speaker and nearest diarization turn
+    boundary (within max_nearest_gap seconds) so brief interjections are never
+    left unassigned.
     """
     if not diarize_segments:
         logger.warning("No diarization segments, skipping speaker assignment")
         return transcript_result
 
-    def get_speaker_at_time(time: float) -> Optional[str]:
-        """Get speaker at a specific timestamp."""
-        for seg in diarize_segments:
-            if seg.start <= time <= seg.end:
-                return seg.speaker
-        return None
+    from bisect import bisect_right
+
+    sorted_diar = sorted(diarize_segments, key=lambda s: (s.start, s.end))
+    d_starts = [s.start for s in sorted_diar]
+    d_ends = [s.end for s in sorted_diar]
+    d_speakers = [s.speaker for s in sorted_diar]
+    n_diar = len(sorted_diar)
+
+    # Prefix max of d_ends enables pruning intervals that ended before query start.
+    prefix_max_end = [0.0] * n_diar
+    cur_max = -1.0
+    for i, en in enumerate(d_ends):
+        if en > cur_max:
+            cur_max = en
+        prefix_max_end[i] = cur_max
 
     def get_majority_speaker(start: float, end: float) -> Optional[str]:
-        """Get the speaker who spoke most during a time range."""
+        """Return speaker with greatest temporal overlap over [start, end]."""
+        if end < start:
+            start, end = end, start
+        query_end = end if end > start else start + 1e-4
+
+        # Candidate intervals must satisfy d_starts[i] < query_end.
+        hi = bisect_right(d_starts, query_end) - 1
+        if hi < 0:
+            return None
+
         speaker_times: Dict[str, float] = {}
-        for seg in diarize_segments:
-            # Calculate overlap
-            overlap_start = max(start, seg.start)
-            overlap_end = min(end, seg.end)
-            if overlap_start < overlap_end:
-                duration = overlap_end - overlap_start
-                speaker_times[seg.speaker] = speaker_times.get(seg.speaker, 0) + duration
+        i = hi
+        while i >= 0 and prefix_max_end[i] > start:
+            ov = min(query_end, d_ends[i]) - max(start, d_starts[i])
+            if ov > 0.0:
+                spk = d_speakers[i]
+                speaker_times[spk] = speaker_times.get(spk, 0.0) + ov
+            i -= 1
 
         if not speaker_times:
             return None
         return max(speaker_times, key=speaker_times.get)
 
-    # Process segments
+    def get_nearest_speaker(start: float, end: float) -> Optional[str]:
+        """Return nearest diarization turn speaker within max_nearest_gap seconds."""
+        if not fill_nearest:
+            return None
+        mid = 0.5 * (start + end)
+        idx = bisect_right(d_starts, mid)
+        best_spk = None
+        best_dist = max_nearest_gap
+
+        # Scan a generous neighborhood around bisect point so isolated shouts still match.
+        lo_scan = max(0, idx - 16)
+        hi_scan = min(n_diar, idx + 4)
+        for i in range(lo_scan, hi_scan):
+            if d_starts[i] <= mid <= d_ends[i]:
+                return d_speakers[i]
+            dist = min(abs(mid - d_starts[i]), abs(mid - d_ends[i]))
+            if dist <= best_dist:
+                best_dist = dist
+                best_spk = d_speakers[i]
+        return best_spk
+
+    # Process segments and words
     result = dict(transcript_result)
     segments = result.get("segments", [])
 
     for segment in segments:
-        # Assign speaker to segment
-        speaker = get_majority_speaker(segment.get("start", 0), segment.get("end", 0))
-        segment["speaker"] = speaker
+        seg_start = float(segment.get("start", 0.0) or 0.0)
+        seg_end = float(segment.get("end", seg_start) or seg_start)
+        seg_speaker = get_majority_speaker(seg_start, seg_end)
+        if seg_speaker is None:
+            seg_speaker = get_nearest_speaker(seg_start, seg_end)
+        segment["speaker"] = seg_speaker
 
-        # Assign speaker to words if present
         words = segment.get("words", [])
         for word in words:
-            word_speaker = get_speaker_at_time((word.get("start", 0) + word.get("end", 0)) / 2)
-            word["speaker"] = word_speaker or speaker
+            w_start = word.get("start")
+            w_end = word.get("end")
+            if w_start is not None and w_end is not None:
+                ws = float(w_start)
+                we = float(w_end)
+                word_speaker = get_majority_speaker(ws, we)
+                if word_speaker is None:
+                    word_speaker = seg_speaker or get_nearest_speaker(ws, we)
+            else:
+                word_speaker = seg_speaker
+            word["speaker"] = word_speaker
 
     # Add speaker embeddings if available
     if speaker_embeddings:

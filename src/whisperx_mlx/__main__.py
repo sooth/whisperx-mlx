@@ -147,8 +147,8 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--diarization-backend",
         default="auto",
-        choices=["auto", "senko", "pyannote"],
-        help="Diarization backend: 'auto' uses Senko on macOS Apple Silicon, pyannote elsewhere",
+        choices=["auto", "coreml", "senko", "pyannote"],
+        help="Diarization backend: 'auto' uses native CoreML ANE on macOS Apple Silicon, falling back to Senko or pyannote",
     )
     parser.add_argument(
         "--hf-token",

@@ -196,22 +196,28 @@ class SelfAttention(nn.Module):
         k = k.reshape(batch, seq_len, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
         v = v.reshape(batch, seq_len, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
 
-        # Attention scores
-        attn_weights = (q @ k.transpose(0, 1, 3, 2)) * self.scale
-        if mask is not None:
-            # mask: (batch, seq) True = valid key. Broadcast over heads and queries.
-            # -1e4 not -inf: fp16-safe; padded keys must not change unpadded softmax.
-            key_mask = mask[:, None, None, :]
-            attn_weights = mx.where(
-                key_mask,
-                attn_weights,
-                mx.array(-1e4, dtype=attn_weights.dtype),
+        if mask is None and not self.training:
+            # Fused Metal SDPA avoids materializing [B, 12, T, T] softmax tensors
+            attn_output = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=self.scale
             )
-        attn_weights = mx.softmax(attn_weights, axis=-1)
-        attn_weights = self.dropout(attn_weights)
+        else:
+            # Attention scores
+            attn_weights = (q @ k.transpose(0, 1, 3, 2)) * self.scale
+            if mask is not None:
+                # mask: (batch, seq) True = valid key. Broadcast over heads and queries.
+                # -1e4 not -inf: fp16-safe; padded keys must not change unpadded softmax.
+                key_mask = mask[:, None, None, :]
+                attn_weights = mx.where(
+                    key_mask,
+                    attn_weights,
+                    mx.array(-1e4, dtype=attn_weights.dtype),
+                )
+            attn_weights = mx.softmax(attn_weights, axis=-1)
+            attn_weights = self.dropout(attn_weights)
 
-        # Apply attention to values
-        attn_output = attn_weights @ v
+            # Apply attention to values
+            attn_output = attn_weights @ v
 
         # Reshape back: (batch, heads, seq, head_dim) -> (batch, seq, hidden)
         attn_output = attn_output.transpose(0, 2, 1, 3).reshape(batch, seq_len, -1)

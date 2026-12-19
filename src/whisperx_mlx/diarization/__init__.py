@@ -5,6 +5,7 @@ This module provides platform detection and automatic backend selection
 for optimal diarization performance on different hardware configurations.
 
 Backends:
+- coreml: Native CoreML ANE community-1 + Accelerate VBx diarization (macOS Apple Silicon, concurrent with MLX GPU)
 - senko: CoreML-accelerated diarization (macOS Apple Silicon only, ~7.7s for 1hr audio)
 - pyannote: PyTorch-based diarization (cross-platform, slower on CPU)
 """
@@ -27,6 +28,20 @@ logger = logging.getLogger(__name__)
 def is_apple_silicon() -> bool:
     """Check if running on Apple Silicon Mac."""
     return sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def is_coreml_diarization_available() -> bool:
+    """Check if native CoreML ANE community-1 diarization is available."""
+    if not is_apple_silicon():
+        return False
+
+    try:
+        from whisperx_mlx._native import get_native_lib
+        from whisperx_mlx.diarization.coreml_backend import find_coreml_diarization_dir
+
+        return find_coreml_diarization_dir() is not None and get_native_lib() is not None
+    except Exception:
+        return False
 
 
 def is_senko_available() -> bool:
@@ -53,6 +68,8 @@ def is_pyannote_available() -> bool:
 def get_available_backends() -> list[str]:
     """Get list of available diarization backends."""
     backends = []
+    if is_coreml_diarization_available():
+        backends.append("coreml")
     if is_senko_available():
         backends.append("senko")
     if is_pyannote_available():
@@ -64,9 +81,13 @@ def get_default_backend() -> str:
     """Determine the optimal diarization backend for the current platform.
 
     Returns:
-        Backend name: 'senko' on Apple Silicon with senko installed,
-        'pyannote' otherwise
+        Backend name: 'coreml' on Apple Silicon when CoreML community-1 models
+        are available, 'senko' if Senko is installed, 'pyannote' otherwise
     """
+    if is_coreml_diarization_available():
+        logger.info("Apple Silicon detected with CoreML community-1 models - using native CoreML ANE diarization")
+        return "coreml"
+
     if is_senko_available():
         logger.info("Apple Silicon detected with Senko support - using CoreML diarization")
         return "senko"
@@ -77,6 +98,7 @@ def get_default_backend() -> str:
 
     raise ImportError(
         "No diarization backend available. Install either:\n"
+        "  - coreml (Apple Silicon community-1 CoreML models)\n"
         "  - senko (for Apple Silicon): pip install senko\n"
         "  - pyannote-audio (cross-platform): pip install pyannote-audio"
     )
@@ -109,7 +131,19 @@ def load_diarization_pipeline(
     if backend == "auto":
         backend = get_default_backend()
 
-    if backend == "senko":
+    if backend == "coreml":
+        if not is_coreml_diarization_available():
+            raise RuntimeError(
+                "CoreML diarization backend requires Apple Silicon and compiled community-1 "
+                "CoreML models (WHISPERX_COREML_DIARIZATION_DIR or "
+                "~/Library/Application Support/FluidAudio/Models/speaker-diarization)."
+            )
+
+        from whisperx_mlx.diarization.coreml_backend import CoreMLDiarizationPipeline
+        logger.info("Loading native CoreML ANE community-1 diarization backend")
+        return CoreMLDiarizationPipeline()
+
+    elif backend == "senko":
         if not is_senko_available():
             if is_apple_silicon():
                 raise ImportError(
@@ -151,6 +185,7 @@ def load_diarization_pipeline(
 __all__ = [
     "load_diarization_pipeline",
     "is_apple_silicon",
+    "is_coreml_diarization_available",
     "is_senko_available",
     "is_pyannote_available",
     "get_available_backends",

@@ -122,6 +122,7 @@ class MLXWhisperPipeline(ASRBackend):
         self._decoding_task = None
         self._decoding_task_key = None
         self._tokenizer_cache: Dict[str, Any] = {}
+        self._mel_cache: Dict[int, Tuple[Any, Any]] = {}
 
         from whisperx_mlx.backends.mlx_speedups import apply_mlx_decode_speedups
 
@@ -310,6 +311,14 @@ class MLXWhisperPipeline(ASRBackend):
         with torch.inference_mode():
             vad_segments = self.vad_model({"waveform": waveform, "sample_rate": SAMPLE_RATE})
 
+        # Notify any active concurrent diarizer right after Silero VAD completes
+        # so diarization runs uncontested with VAD and skips non-speech/music regions.
+        try:
+            from whisperx_mlx.transcribe import _notify_vad_segments
+            _notify_vad_segments(audio, vad_segments)
+        except Exception:
+            pass
+
         if hasattr(self.vad_model, 'merge_chunks'):
             merged_segments = self.vad_model.merge_chunks(
                 vad_segments,
@@ -362,6 +371,15 @@ class MLXWhisperPipeline(ASRBackend):
                 task=task,
             )
 
+            # Selective temperature fallback on any chunk that failed compression_ratio
+            # (instead of silently dropping valid dialogue chunks).
+            results = self._apply_temperature_fallback(
+                results,
+                batch_mels,
+                language=effective_language,
+                task=task,
+            )
+
             # Process results
             batch_segments, _ = self._process_decode_results(results, batch_metadata)
 
@@ -378,6 +396,20 @@ class MLXWhisperPipeline(ASRBackend):
             if print_progress:
                 progress = (batch_end / total_chunks) * 100
                 print(f"Transcription progress: {progress:.1f}%")
+
+        # Trim multi-GB transient KV buffer cache on long audio runs (> 4 GiB)
+        # so repeated/multi-model calls don't thrash the 8 GiB Metal cache ceiling.
+        try:
+            get_cache = getattr(mx, "get_cache_memory", None) or getattr(
+                getattr(mx, "metal", None), "get_cache_memory", None
+            )
+            clear_cache = getattr(mx, "clear_cache", None) or getattr(
+                getattr(mx, "metal", None), "clear_cache", None
+            )
+            if get_cache is not None and clear_cache is not None and get_cache() > 4 * 1024 * 1024 * 1024:
+                clear_cache()
+        except Exception:
+            pass
 
         return {
             "segments": all_segments,
@@ -474,20 +506,28 @@ class MLXWhisperPipeline(ASRBackend):
         audio: np.ndarray,
         merged_segments: List[Dict],
     ) -> Tuple[List[Any], List[Dict]]:
-        """Pre-compute mel spectrograms for all VAD chunks.
-
-        Args:
-            audio: Full audio array (16kHz mono float32)
-            merged_segments: Merged VAD segments with 'start'/'end' keys
-
-        Returns:
-            (mel_specs, chunks_metadata) where:
-            - mel_specs: List of mel spectrogram arrays, each shape (80, N_FRAMES)
-            - chunks_metadata: List of dicts with 'offset' and 'duration'
-        """
+        """Pre-compute mel spectrograms for all VAD chunks with cached window/filters."""
         import mlx.core as mx
-        from mlx_whisper.audio import log_mel_spectrogram, pad_or_trim, N_FRAMES
+        from mlx_whisper.audio import (
+            N_FFT,
+            HOP_LENGTH,
+            N_FRAMES,
+            hanning,
+            mel_filters,
+            pad_or_trim,
+            stft,
+        )
         from whisperx_mlx.audio import SAMPLE_RATE
+
+        n_mels = int(self._model.dims.n_mels)
+        cached = self._mel_cache.get(n_mels)
+        if cached is None:
+            window = hanning(N_FFT)
+            filters_t = mel_filters(n_mels).T
+            mx.eval(window, filters_t)
+            cached = (window, filters_t)
+            self._mel_cache[n_mels] = cached
+        window, filters_t = cached
 
         mel_specs = []
         chunks_metadata = []
@@ -502,10 +542,14 @@ class MLXWhisperPipeline(ASRBackend):
             if len(audio_chunk) < SAMPLE_RATE * 0.1:
                 continue
 
-            # Compute mel spectrogram using mlx-whisper
-            # log_mel_spectrogram returns shape (n_frames, n_mels)
-            # MLX Conv1d expects (batch, length, in_channels) = (batch, n_frames, n_mels)
-            mel = log_mel_spectrogram(audio_chunk, n_mels=self._model.dims.n_mels)
+            # Exact per-chunk log_mel_spectrogram math (preserves per-chunk max - 8.0)
+            audio_mx = mx.array(audio_chunk)
+            freqs = stft(audio_mx, window, nperseg=N_FFT, noverlap=HOP_LENGTH)
+            magnitudes = freqs[:-1, :].abs().square()
+            mel_spec = magnitudes @ filters_t
+            log_spec = mx.maximum(mel_spec, 1e-10).log10()
+            log_spec = mx.maximum(log_spec, log_spec.max() - 8.0)
+            mel = (log_spec + 4.0) / 4.0
 
             # Pad/trim to N_FRAMES (3000 for 30s) on the time axis (axis=0)
             mel = pad_or_trim(mel, N_FRAMES, axis=0)
@@ -517,6 +561,9 @@ class MLXWhisperPipeline(ASRBackend):
                 "segment": seg,
             })
 
+        if mel_specs:
+            mx.eval(*mel_specs)
+
         return mel_specs, chunks_metadata
 
     def _decode_mel_batch(
@@ -524,13 +571,15 @@ class MLXWhisperPipeline(ASRBackend):
         mel_batch: Any,  # mx.array
         language: Optional[str] = None,
         task: str = "transcribe",
+        temperature: Optional[float] = None,
     ) -> List[Any]:  # List[DecodingResult]
         """Decode a batch of mel spectrograms.
 
         Args:
-            mel_batch: Batched mel spectrograms, shape (batch_size, 80, 3000)
+            mel_batch: Batched mel spectrograms, shape (batch_size, 3000, n_mels)
             language: Language code
             task: 'transcribe' or 'translate'
+            temperature: Optional temperature override (for selective fallback)
 
         Returns:
             List of DecodingResult objects
@@ -539,31 +588,82 @@ class MLXWhisperPipeline(ASRBackend):
 
         # Build decoding options from asr_options
         temperatures = self.asr_options.get("temperatures", (0.0, 0.2, 0.4, 0.6, 0.8, 1.0))
-        temp = temperatures[0] if isinstance(temperatures, (list, tuple)) else temperatures
+        if temperature is None:
+            temp = temperatures[0] if isinstance(temperatures, (list, tuple)) else temperatures
+        else:
+            temp = temperature
         suppress_tokens = self.asr_options.get("suppress_tokens", "-1")
+        initial_prompt = self.asr_options.get("initial_prompt")
 
         options = DecodingOptions(
             task=task,
             language=language,
             temperature=temp,
+            prompt=initial_prompt,
             fp16=True,
             suppress_tokens=suppress_tokens,
             without_timestamps=False,  # We need timestamps for segment splitting
         )
 
-        key = (task, language, temp, suppress_tokens)
-        if self._decoding_task is None or self._decoding_task_key != key:
-            self._decoding_task = DecodingTask(self._model, options)
-            self._decoding_task_key = key
+        key = (task, language, temp, suppress_tokens, initial_prompt)
+        if temperature is None:
+            if self._decoding_task is None or self._decoding_task_key != key:
+                self._decoding_task = DecodingTask(self._model, options)
+                self._decoding_task_key = key
+            decoding_task = self._decoding_task
+        else:
+            decoding_task = DecodingTask(self._model, options)
+
         import gc
 
         gc_on = gc.isenabled()
         gc.disable()
         try:
-            return self._decoding_task.run(mel_batch)
+            return decoding_task.run(mel_batch)
         finally:
             if gc_on:
                 gc.enable()
+
+    def _apply_temperature_fallback(
+        self,
+        results: List[Any],
+        batch_mels: Any,
+        language: Optional[str],
+        task: str,
+    ) -> List[Any]:
+        """Re-decode only chunks that exceeded compression_ratio_threshold via temperature fallback."""
+        temperatures = self.asr_options.get("temperatures", (0.0, 0.2, 0.4, 0.6, 0.8, 1.0))
+        if not isinstance(temperatures, (list, tuple)) or len(temperatures) <= 1:
+            return results
+
+        compression_threshold = self.asr_options.get("compression_ratio_threshold", 2.4)
+        no_speech_threshold = self.asr_options.get("no_speech_threshold", 0.6)
+        if not compression_threshold:
+            return results
+
+        updated = list(results)
+        for idx, res in enumerate(results):
+            if no_speech_threshold and res.no_speech_prob > no_speech_threshold:
+                continue
+            if res.compression_ratio <= compression_threshold:
+                continue
+
+            best = res
+            single_mel = batch_mels[idx : idx + 1]
+            for t_fb in temperatures[1:]:
+                cand = self._decode_mel_batch(
+                    single_mel,
+                    language=language,
+                    task=task,
+                    temperature=float(t_fb),
+                )[0]
+                if cand.text and cand.compression_ratio < best.compression_ratio:
+                    best = cand
+                if cand.compression_ratio <= compression_threshold:
+                    best = cand
+                    break
+            updated[idx] = best
+        return updated
 
     def _process_decode_results(
         self,
@@ -600,9 +700,10 @@ class MLXWhisperPipeline(ASRBackend):
             if no_speech_threshold and result.no_speech_prob > no_speech_threshold:
                 continue
 
-            # Check compression ratio threshold
+            # Drop only severe repetition loops that even temperature fallback could not rescue
             compression_threshold = self.asr_options.get("compression_ratio_threshold", 2.4)
-            if compression_threshold and result.compression_ratio > compression_threshold:
+            severe_compression = max(compression_threshold * 1.5, 3.6) if compression_threshold else None
+            if severe_compression and result.compression_ratio > severe_compression:
                 continue
 
             lang = result.language or "en"

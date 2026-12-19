@@ -47,13 +47,32 @@ def load_audio(file: str, sr: int = SAMPLE_RATE) -> np.ndarray:
     if not os.path.exists(file):
         raise FileNotFoundError(f"Audio file not found: {file}")
 
+    # Fast native CoreAudio path for already-target-rate mono WAV files (bit-exact
+    # PCM16/float32 without spawning an ffmpeg subprocess). Resampled / multi-channel
+    # or video containers use ffmpeg (-vn -sn -dn) to preserve exact resampling parity.
+    if file.lower().endswith(".wav"):
+        try:
+            import wave
+            with wave.open(file, "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getframerate() == sr:
+                    from whisperx_mlx._native import native_load_audio_mono
+                    native_samples = native_load_audio_mono(file, sr)
+                    if native_samples is not None:
+                        return native_samples
+        except Exception:
+            pass
+
     try:
-        # Use FFmpeg to decode, down-mix to mono, and resample
+        # Use FFmpeg to decode audio only (-vn -sn -dn skips video/subtitle demuxing),
+        # down-mix to mono, and resample.
         cmd = [
             "ffmpeg",
             "-nostdin",
             "-threads", "0",
             "-i", file,
+            "-vn",
+            "-sn",
+            "-dn",
             "-f", "s16le",
             "-ac", "1",
             "-acodec", "pcm_s16le",
@@ -70,8 +89,10 @@ def load_audio(file: str, sr: int = SAMPLE_RATE) -> np.ndarray:
             "On Ubuntu: sudo apt install ffmpeg"
         )
 
-    # Convert to float32 and normalize
-    return np.frombuffer(out, np.int16).flatten().astype(np.float32) / 32768.0
+    # Convert to float32 and normalize (avoid redundant .flatten() copy)
+    samples = np.frombuffer(out, np.int16).astype(np.float32)
+    samples *= (1.0 / 32768.0)
+    return samples
 
 
 def pad_or_trim(array, length: int = N_SAMPLES, *, axis: int = -1):
